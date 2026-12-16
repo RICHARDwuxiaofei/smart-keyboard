@@ -14,143 +14,185 @@ import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 class ScreenCaptureOcrPipeline(
     private val context: Context
 ) {
-    private val recognizer by lazy {
-        TextRecognition.getClient(
-            ChineseTextRecognizerOptions.Builder().build()
-        )
+    private val recognizer: TextRecognizer by lazy {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
 
-    fun startCaptureSession(
-        mediaProjection: MediaProjection,
-        onBitmapCaptured: (Bitmap?) -> Unit
-    ) {
-        val metrics = context.resources.displayMetrics
-        val width: Int
-        val height: Int
+    data class CaptureDimensions(
+        val width: Int,
+        val height: Int,
+        val densityDpi: Int
+    )
+
+    private fun resolveDisplayDimensions(): CaptureDimensions {
+        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val resourcesMetrics = context.resources.displayMetrics
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = context.getSystemService(WindowManager::class.java)
-                .currentWindowMetrics
-                .bounds
-            width = bounds.width().coerceAtLeast(metrics.widthPixels)
-            height = bounds.height().coerceAtLeast(metrics.heightPixels)
-        } else {
-            width = metrics.widthPixels
-            height = metrics.heightPixels
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val width = bounds.width().coerceAtLeast(1)
+            val height = bounds.height().coerceAtLeast(1)
+            return CaptureDimensions(width, height, resourcesMetrics.densityDpi)
         }
-
-        val density = metrics.densityDpi
-        val handlerThread = HandlerThread("ai-screen-capture").apply { start() }
-        val handler = Handler(handlerThread.looper)
-        val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        var virtualDisplay: VirtualDisplay? = null
-        var completed = false
-
-        val projectionCallback = object : MediaProjection.Callback() {
-            override fun onStop() {
-                if (!completed) {
-                    completed = true
-                    onBitmapCaptured(null)
-                }
-                imageReader.setOnImageAvailableListener(null, null)
-                virtualDisplay?.release()
-                imageReader.close()
-                handlerThread.quitSafely()
-            }
+        val realMetrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val display = windowManager.defaultDisplay
+        if (display != null) {
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(realMetrics)
         }
-
-        fun finish(bitmap: Bitmap?) {
-            if (completed) return
-            completed = true
-            imageReader.setOnImageAvailableListener(null, null)
-            virtualDisplay?.release()
-            mediaProjection.unregisterCallback(projectionCallback)
-            imageReader.close()
-            handlerThread.quitSafely()
-            onBitmapCaptured(bitmap)
-        }
-
-        mediaProjection.registerCallback(projectionCallback, handler)
-        imageReader.setOnImageAvailableListener({ reader ->
-            val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-            if (image == null) {
-                finish(null)
-                return@setOnImageAvailableListener
-            }
-            val bitmap = runCatching {
-                image.use { it.toBitmap(width, height) }
-            }.onFailure {
-                Timber.w(it, "Failed to convert screen capture frame to Bitmap")
-            }.getOrNull()
-            finish(bitmap)
-        }, handler)
-
-        virtualDisplay = mediaProjection.createVirtualDisplay(
-            "ai-data-assistance-single-frame",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader.surface,
-            null,
-            handler
-        )
+        val width = realMetrics.widthPixels.takeIf { it > 0 } ?: resourcesMetrics.widthPixels
+        val height = realMetrics.heightPixels.takeIf { it > 0 } ?: resourcesMetrics.heightPixels
+        val density = realMetrics.densityDpi.takeIf { it > 0 } ?: resourcesMetrics.densityDpi
+        return CaptureDimensions(width.coerceAtLeast(1), height.coerceAtLeast(1), density)
     }
 
-    suspend fun captureSingleFrame(mediaProjection: MediaProjection?): Bitmap? {
+    suspend fun captureSingleFrame(
+        mediaProjection: MediaProjection?,
+        excludeBottomFromY: Int? = null,
+        timeoutMs: Long = DefaultCaptureTimeoutMs
+    ): Bitmap? {
         val projection = mediaProjection ?: return null
-        return suspendCancellableCoroutine { continuation ->
-            startCaptureSession(projection) { bitmap ->
-                if (continuation.isActive) {
-                    continuation.resume(bitmap)
-                } else {
-                    bitmap?.recycle()
+        val dims = resolveDisplayDimensions()
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { continuation ->
+                val handlerThread = HandlerThread("ai-screen-capture").apply { start() }
+                val handler = Handler(handlerThread.looper)
+                val imageReader = ImageReader.newInstance(
+                    dims.width,
+                    dims.height,
+                    PixelFormat.RGBA_8888,
+                    2
+                )
+                val completed = AtomicBoolean(false)
+                var virtualDisplay: VirtualDisplay? = null
+
+                lateinit var projectionCallback: MediaProjection.Callback
+
+                fun cleanup() {
+                    runCatching { imageReader.setOnImageAvailableListener(null, null) }
+                    runCatching { virtualDisplay?.release() }
+                    virtualDisplay = null
+                    runCatching { projection.unregisterCallback(projectionCallback) }
+                    runCatching { imageReader.close() }
+                    runCatching { handlerThread.quitSafely() }
+                }
+
+                fun finish(bitmap: Bitmap?) {
+                    if (!completed.compareAndSet(false, true)) {
+                        bitmap?.recycle()
+                        return
+                    }
+                    cleanup()
+                    if (continuation.isActive) {
+                        continuation.resume(bitmap)
+                    } else {
+                        bitmap?.recycle()
+                    }
+                }
+
+                projectionCallback = object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        finish(null)
+                    }
+                }
+
+                continuation.invokeOnCancellation {
+                    if (completed.compareAndSet(false, true)) {
+                        cleanup()
+                    }
+                }
+
+                try {
+                    projection.registerCallback(projectionCallback, handler)
+                    imageReader.setOnImageAvailableListener({ reader ->
+                        if (completed.get()) return@setOnImageAvailableListener
+                        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                        val bitmap = runCatching {
+                            image.use { img ->
+                                val full = img.toBitmap(dims.width, dims.height)
+                                cropExcludingKeyboard(full, excludeBottomFromY)
+                            }
+                        }.onFailure {
+                            Timber.w(it, "Failed to convert screen capture frame to Bitmap")
+                            AiDebugLog.append(context, "OCR bitmap conversion failed: ${it.message}")
+                        }.getOrNull()
+                        if (bitmap != null) {
+                            finish(bitmap)
+                        }
+                    }, handler)
+
+                    virtualDisplay = projection.createVirtualDisplay(
+                        "ai-data-assistance-single-frame",
+                        dims.width,
+                        dims.height,
+                        dims.densityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        imageReader.surface,
+                        null,
+                        handler
+                    )
+                } catch (e: Throwable) {
+                    Timber.w(e, "Failed to create VirtualDisplay for OCR capture")
+                    AiDebugLog.append(context, "OCR createVirtualDisplay failed: ${e.javaClass.simpleName}: ${e.message}")
+                    if (e is SecurityException || e is IllegalStateException) {
+                        AiMediaProjectionStore.invalidateProjection(context, stopProjection = true)
+                    }
+                    finish(null)
                 }
             }
         }
     }
 
-    fun processOcr(bitmap: Bitmap, onTextExtracted: (String) -> Unit) {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
+    suspend fun recognizeOffline(bitmap: Bitmap): String = suspendCancellableCoroutine { continuation ->
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        recognizer.process(inputImage)
             .addOnSuccessListener { result ->
-                onTextExtracted(result.text.trim())
+                if (continuation.isActive) {
+                    continuation.resume(result.text.trim())
+                }
             }
             .addOnFailureListener { throwable ->
                 Timber.w(throwable, "Offline OCR failed")
-                onTextExtracted("")
-            }
-    }
-
-    suspend fun recognizeOffline(bitmap: Bitmap): String {
-        return suspendCancellableCoroutine { continuation ->
-            processOcr(bitmap) { text ->
+                AiDebugLog.append(context, "OCR mlkit failure: ${throwable.javaClass.simpleName}: ${throwable.message}")
                 if (continuation.isActive) {
-                    continuation.resume(text)
+                    continuation.resume("")
                 }
             }
-        }
     }
 
-    suspend fun extractTextOnce(mediaProjection: MediaProjection?): String = withContext(Dispatchers.IO) {
-        val bitmap = captureSingleFrame(mediaProjection) ?: return@withContext ""
+    suspend fun extractTextOnce(
+        mediaProjection: MediaProjection?,
+        excludeBottomFromY: Int? = null
+    ): String = withContext(Dispatchers.IO) {
+        val bitmap = captureSingleFrame(mediaProjection, excludeBottomFromY) ?: return@withContext ""
         try {
             recognizeOffline(bitmap)
         } finally {
-            bitmap.recycle()
+            if (!bitmap.isRecycled) {
+                bitmap.recycle()
+            }
         }
+    }
+
+    fun close() {
+        runCatching { recognizer.close() }
     }
 
     private fun Image.toBitmap(expectedWidth: Int, expectedHeight: Int): Bitmap {
@@ -162,20 +204,39 @@ class ScreenCaptureOcrPipeline(
         val paddedWidth = expectedWidth + rowPadding / pixelStride
         val paddedBitmap = Bitmap.createBitmap(paddedWidth, expectedHeight, Bitmap.Config.ARGB_8888)
         paddedBitmap.copyPixelsFromBuffer(buffer)
+        if (paddedWidth == expectedWidth) {
+            return paddedBitmap
+        }
         val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, expectedWidth, expectedHeight)
         paddedBitmap.recycle()
         return cropped
     }
 
     private inline fun <T : AutoCloseable?, R> T.use(block: (T) -> R): R {
-        var closed = false
         try {
             return block(this)
         } finally {
-            if (!closed) {
-                closed = true
-                this?.close()
-            }
+            runCatching { this?.close() }
+        }
+    }
+
+    companion object {
+        private const val DefaultCaptureTimeoutMs = 3500L
+
+        internal fun computeCropHeight(fullHeight: Int, excludeBottomFromY: Int?): Int {
+            if (excludeBottomFromY == null) return fullHeight
+            if (excludeBottomFromY <= 0 || excludeBottomFromY >= fullHeight) return fullHeight
+            // Keep at least 25% of screen height; otherwise fall back to full screen.
+            val minUsefulHeight = (fullHeight * 0.25f).toInt().coerceAtLeast(120)
+            return if (excludeBottomFromY >= minUsefulHeight) excludeBottomFromY else fullHeight
+        }
+
+        private fun cropExcludingKeyboard(bitmap: Bitmap, excludeBottomFromY: Int?): Bitmap {
+            val cropHeight = computeCropHeight(bitmap.height, excludeBottomFromY)
+            if (cropHeight >= bitmap.height) return bitmap
+            val cropped = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, cropHeight)
+            bitmap.recycle()
+            return cropped
         }
     }
 }

@@ -28,7 +28,7 @@ object AiInlinePanel {
 
     fun shouldShow(text: String = panelText): Boolean {
         val value = text.trim()
-        return value.contains('\n') || value.length > 48
+        return value.contains('\n') || value.length > 32
     }
 
     fun addListener(listener: () -> Unit) {

@@ -166,7 +166,7 @@ class CommaKey(
         src = R.drawable.ic_baseline_tag_faces_24
     ),
     setOf(
-        Behavior.Press(KeyAction.AiCaptureCurrentInputAction)
+        Behavior.Press(KeyAction.FcitxKeyAction(","))
     ),
     arrayOf(
         Popup.Preview(","),

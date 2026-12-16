@@ -6,57 +6,110 @@ package org.fcitx.fcitx5.android.extension.ai
 import java.util.concurrent.CopyOnWriteArraySet
 
 object AiManualInputPanel {
+    private val lock = Any()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val builder = StringBuilder()
 
     @Volatile
     private var visible = false
 
+    @Volatile
+    private var composingText = ""
+
     fun show(initialText: String = "", replace: Boolean = true) {
-        if (replace) {
-            builder.clear()
-            builder.append(initialText)
+        synchronized(lock) {
+            if (replace) {
+                builder.clear()
+                builder.append(initialText)
+            }
+            composingText = ""
+            visible = true
         }
-        visible = true
         notifyChanged()
     }
 
     fun hide(clearText: Boolean = false) {
-        visible = false
-        if (clearText) builder.clear()
+        synchronized(lock) {
+            visible = false
+            composingText = ""
+            if (clearText) builder.clear()
+        }
         notifyChanged()
     }
 
     fun isVisible(): Boolean = visible
 
-    fun currentText(): String = builder.toString()
+    fun currentText(): String = synchronized(lock) { builder.toString() }
+
+    fun currentComposingText(): String = composingText
+
+    fun setComposing(text: String) {
+        if (composingText == text) return
+        composingText = text
+        notifyChanged()
+    }
 
     fun setText(text: String) {
-        builder.clear()
-        builder.append(text)
-        visible = true
+        synchronized(lock) {
+            builder.clear()
+            builder.append(text)
+            composingText = ""
+            visible = true
+        }
         notifyChanged()
+    }
+
+    fun updateTextFromEditor(text: String) {
+        val changed = synchronized(lock) {
+            if (builder.toString() == text) {
+                false
+            } else {
+                builder.clear()
+                builder.append(text)
+                true
+            }
+        }
+        if (changed) notifyChanged()
     }
 
     fun append(text: String) {
         if (text.isEmpty()) return
-        builder.append(text)
-        visible = true
+        synchronized(lock) {
+            composingText = ""
+            builder.append(text)
+            visible = true
+        }
         notifyChanged()
     }
 
-    fun backspace() {
-        if (builder.isNotEmpty()) {
-            builder.deleteCharAt(builder.length - 1)
-            notifyChanged()
+    fun backspace(count: Int = 1) {
+        if (count <= 0) return
+        val changed = synchronized(lock) {
+            var removed = false
+            repeat(count) {
+                if (builder.isNotEmpty()) {
+                    val lastCodePoint = Character.codePointBefore(builder, builder.length)
+                    builder.delete(builder.length - Character.charCount(lastCodePoint), builder.length)
+                    removed = true
+                }
+            }
+            removed
         }
+        if (changed) notifyChanged()
     }
 
     fun clear() {
-        if (builder.isEmpty() && !visible) return
-        builder.clear()
-        visible = false
-        notifyChanged()
+        val changed = synchronized(lock) {
+            if (builder.isEmpty() && !visible && composingText.isEmpty()) {
+                false
+            } else {
+                builder.clear()
+                composingText = ""
+                visible = false
+                true
+            }
+        }
+        if (changed) notifyChanged()
     }
 
     fun addListener(listener: () -> Unit) {

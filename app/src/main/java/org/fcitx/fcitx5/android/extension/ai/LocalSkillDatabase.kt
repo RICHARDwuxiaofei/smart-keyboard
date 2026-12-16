@@ -58,22 +58,33 @@ interface SkillDao {
     @Transaction
     suspend fun replaceAll(skills: List<SkillEntity>) {
         clear()
-        upsertAll(skills)
+        if (skills.isNotEmpty()) {
+            upsertAll(skills)
+        }
         rebuildFts()
     }
 
     @Transaction
     suspend fun addOrReplaceAll(skills: List<SkillEntity>) {
-        upsertAll(skills)
+        if (skills.isNotEmpty()) {
+            upsertAll(skills)
+        }
         rebuildFts()
     }
+
+    @Query("SELECT COUNT(*) FROM SkillEntity")
+    suspend fun count(): Int
+
+    @Query("SELECT * FROM SkillEntity ORDER BY length(keyword) DESC, id ASC LIMIT :limit")
+    suspend fun getAll(limit: Int = 2000): List<SkillEntity>
 
     @Query(
         """
         SELECT * FROM SkillEntity
-        WHERE keyword LIKE '%' || :query || '%'
-           OR :query LIKE '%' || keyword || '%'
+        WHERE keyword LIKE '%' || :query || '%' ESCAPE '\'
+           OR :query LIKE '%' || keyword || '%' ESCAPE '\'
         ORDER BY length(keyword) DESC, id ASC
+        LIMIT 50
         """
     )
     suspend fun searchSkills(query: String): List<SkillEntity>
@@ -87,13 +98,13 @@ interface SkillDao {
         LIMIT :limit
         """
     )
-    suspend fun searchSkillsFts(query: String, limit: Int = 20): List<SkillEntity>
+    suspend fun searchSkillsFts(query: String, limit: Int = 30): List<SkillEntity>
 
     @Query(
         """
         SELECT * FROM SkillEntity
-        WHERE keyword LIKE '%' || :query || '%'
-           OR :query LIKE '%' || keyword || '%'
+        WHERE keyword LIKE '%' || :query || '%' ESCAPE '\'
+           OR :query LIKE '%' || keyword || '%' ESCAPE '\'
         ORDER BY length(keyword) DESC, id ASC
         LIMIT 1
         """
@@ -134,13 +145,16 @@ abstract class LocalSkillDatabase : RoomDatabase() {
             }
         }
 
-        fun likeQuery(rawText: String): String {
-            val normalized = rawText
+        fun escapeLike(rawText: String): String {
+            return rawText
                 .trim()
                 .replace("\\", "\\\\")
                 .replace("%", "\\%")
                 .replace("_", "\\_")
-            return "%$normalized%"
+        }
+
+        fun likeQuery(rawText: String): String {
+            return "%${escapeLike(rawText)}%"
         }
 
         fun keywordQuery(keyword: String): String {
@@ -154,8 +168,36 @@ abstract class LocalSkillDatabase : RoomDatabase() {
                 .asSequence()
                 .map { it.trim() }
                 .filter { it.length >= 2 }
+                .distinct()
                 .take(8)
                 .joinToString(" OR ") { "\"${it.replace("\"", "\"\"")}\"" }
+        }
+
+        suspend fun findBestAnswer(dao: SkillDao, rawText: String): SkillEntity? {
+            val trimmed = rawText.trim()
+            if (trimmed.isBlank()) return null
+
+            val fts = ftsQuery(trimmed)
+            val ftsHits = if (fts.isNotBlank()) {
+                runCatching { dao.searchSkillsFts(fts) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val directLikeHits = runCatching {
+                dao.searchSkills(escapeLike(trimmed.take(512)))
+            }.getOrDefault(emptyList())
+
+            val mergedFast = LinkedHashMap<Int, SkillEntity>()
+            ftsHits.forEach { mergedFast[it.id] = it }
+            directLikeHits.forEach { mergedFast[it.id] = it }
+
+            LocalSkillMatcher.selectBestHit(trimmed, mergedFast.values.toList())?.let {
+                return it
+            }
+
+            // Fallback for Chinese continuous OCR text where SQLite FTS4 simple tokenizer cannot split terms.
+            val allSkills = runCatching { dao.getAll() }.getOrDefault(emptyList())
+            return LocalSkillMatcher.selectBestHit(trimmed, allSkills)
         }
     }
 }

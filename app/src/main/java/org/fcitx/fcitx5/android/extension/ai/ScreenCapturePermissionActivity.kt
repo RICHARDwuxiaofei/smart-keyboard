@@ -8,11 +8,18 @@ import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import timber.log.Timber
 
 class ScreenCapturePermissionActivity : Activity() {
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var projectionManager: MediaProjectionManager
     private var permissionRequestStarted = false
+    private var resultDelivered = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -20,10 +27,18 @@ class ScreenCapturePermissionActivity : Activity() {
         projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         if (!permissionRequestStarted) {
             permissionRequestStarted = true
-            startActivityForResult(
-                projectionManager.createScreenCaptureIntent(),
-                REQUEST_CAPTURE_PERMISSION
-            )
+            runCatching {
+                @Suppress("DEPRECATION")
+                startActivityForResult(
+                    projectionManager.createScreenCaptureIntent(),
+                    REQUEST_CAPTURE_PERMISSION
+                )
+            }.onFailure { throwable ->
+                Timber.w(throwable, "Failed to start screen capture permission intent")
+                resultDelivered = true
+                AiMediaProjectionStore.onPermissionDenied("启动录屏授权失败：${throwable.message}")
+                finish()
+            }
         }
     }
 
@@ -39,24 +54,43 @@ class ScreenCapturePermissionActivity : Activity() {
             finish()
             return
         }
-        if (resultCode == RESULT_OK && data != null) {
+        resultDelivered = true
+        if (resultCode != RESULT_OK || data == null) {
+            AiMediaProjectionStore.onPermissionDenied("用户取消了屏幕捕获授权")
+            finish()
+            return
+        }
+
+        activityScope.launch {
+            val fgsReady = ScreenCaptureForegroundService.ensureStarted(this@ScreenCapturePermissionActivity)
+            if (!fgsReady) {
+                AiMediaProjectionStore.onPermissionDenied("无法启动屏幕捕获前台服务")
+                finish()
+                return@launch
+            }
             runCatching {
                 projectionManager.getMediaProjection(resultCode, data)
             }.onSuccess { projection ->
                 if (projection != null) {
-                    AiMediaProjectionStore.onPermissionGranted(projection)
+                    AiMediaProjectionStore.onPermissionGranted(this@ScreenCapturePermissionActivity, projection)
                 } else {
                     Timber.w("MediaProjectionManager returned null projection")
-                    AiMediaProjectionStore.onPermissionDenied()
+                    AiMediaProjectionStore.onPermissionDenied("系统未返回有效的屏幕捕获会话")
                 }
             }.onFailure { throwable ->
                 Timber.w(throwable, "Failed to create MediaProjection")
-                AiMediaProjectionStore.onPermissionDenied()
+                AiMediaProjectionStore.onPermissionDenied("创建屏幕捕获会话失败：${throwable.message}")
             }
-        } else {
-            AiMediaProjectionStore.onPermissionDenied()
+            finish()
         }
-        finish()
+    }
+
+    override fun onDestroy() {
+        if (!resultDelivered && isFinishing) {
+            AiMediaProjectionStore.onPermissionDenied("屏幕捕获授权页面被提前关闭")
+        }
+        activityScope.cancel()
+        super.onDestroy()
     }
 
     companion object {

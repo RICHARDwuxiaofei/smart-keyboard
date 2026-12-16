@@ -21,34 +21,53 @@ class SmoothTextInjector(
     private val service: FcitxInputMethodService,
     private val scope: CoroutineScope
 ) {
+    @Volatile
     private var activeJob: Job? = null
 
-    fun injectTextSmoothly(connection: InputConnection, text: String): Job {
+    fun isInjecting(): Boolean = activeJob?.isActive == true
+
+    fun injectTextSmoothly(
+        connection: InputConnection,
+        text: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ): Job {
         activeJob?.cancel()
-        activeJob = scope.launch(Dispatchers.Main.immediate) {
-            val content = text.takeIf { it.isNotBlank() } ?: return@launch
+        val job = scope.launch(Dispatchers.Main.immediate) {
+            val units = splitCodePoints(text)
+            if (units.isEmpty()) {
+                onComplete?.invoke(false)
+                return@launch
+            }
+            var succeeded = false
             try {
+                service.finishComposing()
                 connection.finishComposingText()
-                content.toCharArray().forEach { char ->
+                units.forEachIndexed { index, unit ->
                     coroutineContext.ensureActive()
-                    val committed = connection.commitText(char.toString(), 1)
+                    val committed = connection.commitText(unit, 1)
                     if (!committed) {
-                        throw CancellationException("InputConnection refused commitText")
+                        throw CancellationException("InputConnection refused commitText at index=$index")
                     }
-                    delay(100L + Random.nextLong(20, 50))
+                    if (index < units.lastIndex) {
+                        delay(Random.nextLong(MinDelayMs, MaxDelayMsExclusive))
+                    }
                 }
+                succeeded = true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 Timber.w(e, "Smooth text injection stopped")
+            } finally {
+                onComplete?.invoke(succeeded)
             }
         }
-        return activeJob!!
+        activeJob = job
+        return job
     }
 
-    fun inject(text: String): Job? {
+    fun inject(text: String, onComplete: ((Boolean) -> Unit)? = null): Job? {
         val connection = service.currentInputConnection ?: return null
-        return injectTextSmoothly(connection, text)
+        return injectTextSmoothly(connection, text, onComplete)
     }
 
     suspend fun injectTextSmoothlyBlocking(connection: InputConnection, text: String) {
@@ -60,5 +79,23 @@ class SmoothTextInjector(
     fun cancel() {
         activeJob?.cancel()
         activeJob = null
+    }
+
+    companion object {
+        const val MinDelayMs = 80L
+        const val MaxDelayMsExclusive = 131L
+
+        internal fun splitCodePoints(text: String): List<String> {
+            if (text.isEmpty()) return emptyList()
+            val units = ArrayList<String>(text.length)
+            var offset = 0
+            while (offset < text.length) {
+                val cp = text.codePointAt(offset)
+                val count = Character.charCount(cp)
+                units.add(text.substring(offset, offset + count))
+                offset += count
+            }
+            return units
+        }
     }
 }

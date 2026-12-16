@@ -21,6 +21,8 @@ import org.fcitx.fcitx5.android.daemon.FcitxConnection
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.extension.ai.AiCandidateOverlay
+import org.fcitx.fcitx5.android.extension.ai.DataAssistanceCoordinator
 import org.fcitx.fcitx5.android.input.candidates.floating.PagedCandidatesUi
 import org.fcitx.fcitx5.android.input.preedit.PreeditUi
 import splitties.dimensions.dp
@@ -99,11 +101,34 @@ class CandidatesView(
 
     private val candidatesUi = PagedCandidatesUi(
         ctx, theme, setupTextView,
-        onCandidateClick = { index -> fcitx.launchOnReady { it.select(index) } },
-        onCandidateAction = { index, text, view -> showCandidateActionMenu(index, text, view) },
+        onCandidateClick = { displayedIndex ->
+            val fcitxIndex = AiCandidateOverlay.mapDisplayedIndexToFcitxIndex(displayedIndex)
+            if (fcitxIndex == null) {
+                if (!AiCandidateOverlay.isLoading()) {
+                    DataAssistanceCoordinator.getInstance(service).injectCandidateOverlayText()
+                }
+            } else {
+                fcitx.launchOnReady { it.select(fcitxIndex) }
+            }
+        },
+        onCandidateAction = { displayedIndex, text, view ->
+            val fcitxIndex = AiCandidateOverlay.mapDisplayedIndexToFcitxIndex(displayedIndex)
+            if (fcitxIndex != null) {
+                showCandidateActionMenu(fcitxIndex, text, view)
+            }
+        },
         onPrevPage = { fcitx.launchOnReady { it.offsetCandidatePage(-1) } },
         onNextPage = { fcitx.launchOnReady { it.offsetCandidatePage(1) } }
     )
+
+    private val aiCandidateListener: () -> Unit = {
+        post {
+            if (handleEvents) {
+                updateUi()
+            }
+        }
+        Unit
+    }
 
     override fun onStartHandleFcitxEvent() {
         val inputPanelData = fcitx.runImmediately { inputPanelCached }
@@ -127,6 +152,7 @@ class CandidatesView(
     private fun evaluateVisibility(): Boolean {
         return inputPanel.preedit.isNotEmpty() ||
                 paged.candidates.isNotEmpty() ||
+                AiCandidateOverlay.hasOverlay() ||
                 inputPanel.auxUp.isNotEmpty() ||
                 inputPanel.auxDown.isNotEmpty()
     }
@@ -134,12 +160,20 @@ class CandidatesView(
     private fun updateUi() {
         preeditUi.update(inputPanel)
         preeditUi.root.visibility = if (preeditUi.visible) VISIBLE else GONE
-        candidatesUi.update(paged, orientation)
-        if (evaluateVisibility()) {
+        val effectivePaged = if (AiCandidateOverlay.hasOverlay()) {
+            paged.copy(
+                candidates = AiCandidateOverlay.applyTo(paged.candidates),
+                cursorIndex = if (paged.cursorIndex >= 0) paged.cursorIndex + 1 else 0
+            )
+        } else {
+            paged
+        }
+        candidatesUi.update(effectivePaged, orientation)
+        if (handleEvents && evaluateVisibility()) {
             visibility = VISIBLE
         } else {
             // RecyclerView won't update its items when ancestor view is GONE
-            visibility = INVISIBLE
+            visibility = if (handleEvents) INVISIBLE else GONE
         }
     }
 
@@ -245,6 +279,7 @@ class CandidatesView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        AiCandidateOverlay.addListener(aiCandidateListener)
         viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
         viewTreeObserver.addOnPreDrawListener(preDrawListener)
     }
@@ -257,6 +292,7 @@ class CandidatesView(
     }
 
     override fun onDetachedFromWindow() {
+        AiCandidateOverlay.removeListener(aiCandidateListener)
         viewTreeObserver.removeOnPreDrawListener(preDrawListener)
         viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
         touchEventReceiverWindow.dismiss()

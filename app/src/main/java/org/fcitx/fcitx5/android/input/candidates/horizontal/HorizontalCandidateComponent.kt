@@ -102,7 +102,9 @@ class HorizontalCandidateComponent :
                 holder.itemView.setOnClickListener {
                     val fcitxIndex = AiCandidateOverlay.mapDisplayedIndexToFcitxIndex(holder.idx)
                     if (fcitxIndex == null) {
-                        DataAssistanceCoordinator.getInstance(service).injectCandidateOverlayText()
+                        if (!AiCandidateOverlay.isLoading()) {
+                            DataAssistanceCoordinator.getInstance(service).injectCandidateOverlayText()
+                        }
                     } else {
                         fcitx.launchOnReady { it.select(fcitxIndex) }
                     }
@@ -165,8 +167,11 @@ class HorizontalCandidateComponent :
         }
     }
 
-    private val aiCandidateListener = {
-        updateDisplayedCandidates(rawCandidates, rawTotal)
+    private val aiCandidateListener: () -> Unit = {
+        view.post {
+            updateDisplayedCandidates(rawCandidates, rawTotal)
+        }
+        Unit
     }
 
     init {
@@ -176,6 +181,8 @@ class HorizontalCandidateComponent :
     fun dispose() {
         AiCandidateOverlay.removeListener(aiCandidateListener)
     }
+
+    fun rawCandidateTotal(): Int = rawTotal
 
     override val view by lazy {
         object : RecyclerView(context) {
@@ -222,7 +229,7 @@ class HorizontalCandidateComponent :
         rawTotal = total
         updateDisplayedCandidates(candidates, total)
         // not sure why empty candidates won't trigger `FlexboxLayoutManager#onLayoutCompleted()`
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && !AiCandidateOverlay.hasOverlay()) {
             refreshExpanded(0)
         }
     }
@@ -232,7 +239,15 @@ class HorizontalCandidateComponent :
         total: Int
     ) {
         val displayCandidates = AiCandidateOverlay.applyTo(candidates)
-        val displayTotal = if (AiCandidateOverlay.hasSuggestion() && total >= 0) total + 1 else total
+        val hasOverlay = AiCandidateOverlay.hasOverlay()
+        val displayTotal = when {
+            !hasOverlay -> total
+            total >= 0 -> total + 1
+            else -> displayCandidates.size
+        }
         adapter.updateCandidates(displayCandidates, displayTotal)
+        if (displayCandidates.isEmpty()) {
+            refreshExpanded(0)
+        }
     }
 }

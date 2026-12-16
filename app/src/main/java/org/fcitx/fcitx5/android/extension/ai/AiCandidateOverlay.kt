@@ -7,37 +7,67 @@ import org.fcitx.fcitx5.android.core.CandidateWord
 import java.util.concurrent.CopyOnWriteArraySet
 
 object AiCandidateOverlay {
+    data class OverlayState(
+        val displayText: String,
+        val injectableText: String?,
+        val isLoading: Boolean
+    )
+
     @Volatile
-    private var candidateText: String? = null
+    private var state: OverlayState? = null
 
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
+    fun setLoading(statusText: String = "⏳ AI 处理中...") {
+        val text = statusText.trim().ifBlank { "⏳ AI 处理中..." }
+        val next = OverlayState(displayText = text, injectableText = null, isLoading = true)
+        if (state == next) return
+        state = next
+        notifyChanged()
+    }
+
     fun setSuggestion(text: String) {
-        candidateText = text.takeIf { it.isNotBlank() }
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) {
+            clear()
+            return
+        }
+        val preview = formatCandidatePreview(trimmed)
+        val next = OverlayState(displayText = preview, injectableText = trimmed, isLoading = false)
+        if (state == next) return
+        state = next
         notifyChanged()
     }
 
     fun clear() {
-        candidateText = null
+        if (state == null) return
+        state = null
         notifyChanged()
     }
 
-    fun currentText(): String? = candidateText
+    fun currentState(): OverlayState? = state
 
-    fun hasSuggestion(): Boolean = candidateText != null
+    fun currentText(): String? = state?.injectableText
+
+    fun currentDisplayText(): String? = state?.displayText
+
+    fun isLoading(): Boolean = state?.isLoading == true
+
+    fun hasOverlay(): Boolean = state != null
+
+    fun hasSuggestion(): Boolean = state?.injectableText != null
 
     fun applyTo(candidates: Array<CandidateWord>): Array<CandidateWord> {
-        val text = candidateText ?: return candidates
-        return arrayOf(CandidateWord("", text, "", false)) + candidates
+        val current = state ?: return candidates
+        return arrayOf(CandidateWord("", current.displayText, "", false)) + candidates
     }
 
     fun mapDisplayedIndexToFcitxIndex(displayedIndex: Int): Int? {
-        return if (candidateText == null) {
-            displayedIndex
-        } else if (displayedIndex == 0) {
-            null
-        } else {
-            displayedIndex - 1
+        return when {
+            state == null -> displayedIndex
+            displayedIndex == 0 -> null
+            displayedIndex > 0 -> displayedIndex - 1
+            else -> null
         }
     }
 
@@ -47,6 +77,15 @@ object AiCandidateOverlay {
 
     fun removeListener(listener: () -> Unit) {
         listeners -= listener
+    }
+
+    internal fun formatCandidatePreview(text: String, maxChars: Int = 60): String {
+        val singleLine = text.replace(Regex("\\s+"), " ").trim()
+        return if (singleLine.length <= maxChars) {
+            singleLine
+        } else {
+            singleLine.take(maxChars - 1) + "…"
+        }
     }
 
     private fun notifyChanged() {

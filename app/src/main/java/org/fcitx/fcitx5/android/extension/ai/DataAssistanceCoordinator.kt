@@ -5,12 +5,15 @@ package org.fcitx.fcitx5.android.extension.ai
 
 import android.content.ClipData
 import android.media.projection.MediaProjection
+import android.os.SystemClock
 import android.view.inputmethod.ExtractedTextRequest
+import android.widget.Toast
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
@@ -31,9 +34,6 @@ class DataAssistanceCoordinator private constructor(
     private var mediaProjection: MediaProjection? = null
 
     @Volatile
-    private var llmClient: AsyncLlmClient? = null
-
-    @Volatile
     private var activeJob: Job? = null
 
     @Volatile
@@ -42,133 +42,354 @@ class DataAssistanceCoordinator private constructor(
     @Volatile
     private var cachedFinalResult: String = ""
 
-    @Volatile
-    var systemPromptTemplate: String = AsyncLlmClient.DefaultSystemPrompt
-
     fun setMediaProjection(projection: MediaProjection?) {
         mediaProjection = projection
     }
 
-    fun configureDeepSeek(
-        apiKey: String,
-        baseUrl: String = AiConfigStore.DefaultBaseUrl,
-        model: String = AiConfigStore.DefaultModel
-    ) {
-        llmClient = AsyncLlmClient(
-            apiKey = apiKey,
-            baseUrl = baseUrl,
-            model = model
-        )
-    }
-
-    fun triggerDataAssistance() {
-        triggerDataAssistance(configStore.triggerMode)
-    }
-
-    fun triggerDataAssistance(mode: AiTriggerMode) {
-        if (!configStore.enabled) {
-            panicReset()
-            return
-        }
-        val sequence = generationCounter.incrementAndGet()
-        activeJob?.cancel()
-        activeJob = service.lifecycleScope.launch {
-            try {
-                val rawText = when (mode) {
-                    AiTriggerMode.Screenshot -> extractScreenText()
-                    AiTriggerMode.ManualInput -> extractCurrentInputText()
-                }.trim()
-                if (rawText.isBlank() || sequence != generationCounter.get()) {
-                    return@launch
-                }
-                cachedRawText = rawText
-
-                val localAnswer = findLocalAnswer(rawText)
-                val clipboardOnly = mode == AiTriggerMode.ManualInput
-                val finalResult = localAnswer ?: fetchCloudAnswer(rawText, clipboardOnly)
-                if (finalResult.isNullOrBlank() || sequence != generationCounter.get()) {
-                    return@launch
-                }
-
-                cachedFinalResult = finalResult
-                publishResult(finalResult, clipboardOnly)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Timber.w(e, "Data assistance workflow failed")
-                AiCandidateOverlay.clear()
-                AiInlinePanel.clear()
-            }
-        }
-    }
-
-    fun openManualInput(initialText: String = "", replace: Boolean = true) {
-        if (!isManualModeEnabled()) return
-        AiManualInputPanel.show(initialText, replace)
-    }
-
-    fun enableManualModeAndOpenInput(initialText: String = "", replace: Boolean = true) {
-        configStore.enabled = true
-        configStore.triggerMode = AiTriggerMode.ManualInput
-        AiManualInputPanel.show(initialText, replace)
-    }
-
-    fun captureCurrentInputForManualMode() {
-        if (!isManualModeEnabled()) return
-        AiManualInputPanel.setText(extractCurrentInputText())
-    }
-
-    fun triggerCurrentInputAssistance() {
-        if (!isManualModeEnabled()) return
-        triggerDataAssistance(AiTriggerMode.ManualInput)
-    }
-
-    fun triggerManualInputAssistance() {
-        if (!isManualModeEnabled()) return
-        val manualText = AiManualInputPanel.currentText().trim()
-        if (manualText.isBlank()) {
-            triggerDataAssistance(AiTriggerMode.ManualInput)
-        } else {
-            triggerDataAssistanceWithText(manualText)
-        }
-    }
+    fun isAiEnabled(): Boolean = configStore.enabled
 
     fun isManualModeEnabled(): Boolean {
         return configStore.enabled && configStore.triggerMode == AiTriggerMode.ManualInput
     }
 
-    private fun triggerDataAssistanceWithText(rawText: String) {
+    /**
+     * Triggered by Space key long-press.
+     * Returns true if handled by AI assistance, false if caller should fall back to default IME behavior.
+     */
+    fun triggerSpaceLongPress(): Boolean {
+        if (!configStore.enabled) return false
+        if (AiManualInputPanel.isVisible()) {
+            triggerManualInputAssistance()
+            return true
+        }
+        triggerDataAssistance(configStore.triggerMode)
+        return true
+    }
+
+    fun triggerDataAssistance() {
+        if (!configStore.enabled) {
+            notifyUser("AI 模式未开启，请在右上角“三个点”菜单开启")
+            return
+        }
+        triggerDataAssistance(configStore.triggerMode)
+    }
+
+    fun triggerDataAssistance(mode: AiTriggerMode) {
+        if (!configStore.enabled) {
+            notifyUser("AI 模式未开启，请在右上角“三个点”菜单开启")
+            return
+        }
+        when (mode) {
+            AiTriggerMode.Screenshot -> triggerScreenshotOcrAssistance()
+            AiTriggerMode.ManualInput -> triggerCurrentInputAssistance()
+        }
+    }
+
+    fun triggerScreenshotOcrAssistance() {
+        if (!configStore.enabled) {
+            notifyUser("AI 模式未开启，请在右上角“三个点”菜单开启")
+            return
+        }
+        val projection = mediaProjection ?: AiMediaProjectionStore.currentProjection()
+        if (projection == null) {
+            log("OCR permission required; requesting MediaProjection")
+            notifyUser("请授权屏幕捕获用于本地离线 OCR")
+            AiMediaProjectionStore.requestPermission(
+                context = service,
+                afterGrant = {
+                    service.lifecycleScope.launch {
+                        delay(350L)
+                        triggerScreenshotOcrAssistance()
+                    }
+                },
+                afterDeny = { reason ->
+                    log("OCR permission denied: $reason")
+                    notifyUser(reason)
+                }
+            )
+            return
+        }
+
         val sequence = generationCounter.incrementAndGet()
         activeJob?.cancel()
         activeJob = service.lifecycleScope.launch {
             try {
-                val text = rawText.trim()
-                if (text.isBlank() || sequence != generationCounter.get()) return@launch
-                cachedRawText = text
-                val localAnswer = findLocalAnswer(text)
-                val finalResult = localAnswer ?: fetchCloudAnswer(text, clipboardOnly = true)
-                if (finalResult.isNullOrBlank() || sequence != generationCounter.get()) return@launch
-                cachedFinalResult = finalResult
-                publishResult(finalResult, clipboardOnly = true)
+                AiCandidateOverlay.setLoading("⏳ 本地 OCR 识别中...")
+                val excludeFromY = service.getKeyboardTopYOnScreen()
+                log("OCR capture start excludeBottomFromY=$excludeFromY")
+                val ocrText = ocrPipeline.extractTextOnce(projection, excludeBottomFromY = excludeFromY).trim()
+                if (sequence != generationCounter.get()) return@launch
+                if (ocrText.isBlank()) {
+                    log("OCR completed with empty text")
+                    AiCandidateOverlay.clear()
+                    notifyUser("未识别到有效屏幕文字，请确认画面后重试")
+                    return@launch
+                }
+                log("OCR extracted textLength=${ocrText.length}")
+                resolveAndPublishInCoroutine(rawText = ocrText, sequence = sequence, source = "OCR")
             } catch (e: CancellationException) {
+                log("OCR request cancelled")
                 throw e
             } catch (e: Throwable) {
-                Timber.w(e, "Manual data assistance workflow failed")
+                Timber.w(e, "Screenshot OCR assistance workflow failed")
+                log("OCR failure ${e.javaClass.simpleName}: ${e.message}")
                 AiCandidateOverlay.clear()
                 AiInlinePanel.clear()
+                notifyUser("OCR 处理失败：${e.message ?: "未知错误"}")
             }
         }
     }
 
-    private suspend fun extractScreenText(): String {
-        val projection = mediaProjection ?: AiMediaProjectionStore.currentProjection()
-        if (projection != null) {
-            return ocrPipeline.extractTextOnce(projection)
+    fun openManualInputFromPeriodKey() {
+        if (!configStore.enabled) {
+            log("PERIOD long-press ignored: AI mode disabled")
+            notifyUser("AI 模式未开启，请在右上角“三个点”菜单开启")
+            return
         }
-        AiMediaProjectionStore.requestPermission(service) {
-            triggerDataAssistance(AiTriggerMode.Screenshot)
+        clearStaleCandidateOverlayForTyping()
+        resetFcitxComposing()
+        AiManualInputPanel.show(replace = false)
+        log("MANUAL panel opened via period key")
+    }
+
+    fun openManualInput(initialText: String = "", replace: Boolean = true) {
+        if (!configStore.enabled) return
+        clearStaleCandidateOverlayForTyping()
+        resetFcitxComposing()
+        AiManualInputPanel.show(initialText, replace)
+    }
+
+    fun closeManualInputPanel(clearText: Boolean = false) {
+        resetFcitxComposing()
+        if (activeJob?.isActive == true) {
+            generationCounter.incrementAndGet()
+            activeJob?.cancel()
+            activeJob = null
+            if (AiCandidateOverlay.isLoading()) {
+                AiCandidateOverlay.clear()
+            }
+            log("MANUAL panel closed and in-flight request cancelled")
+        } else {
+            log("MANUAL panel closed")
         }
-        return ""
+        AiManualInputPanel.hide(clearText = clearText)
+    }
+
+    fun captureCurrentInputForManualMode() {
+        if (!configStore.enabled) {
+            notifyUser("请先开启 AI 模式")
+            return
+        }
+        val captured = extractCurrentInputText()
+        if (captured.isBlank()) {
+            log("CURRENT_INPUT capture empty")
+            notifyUser("当前目标输入框没有可读取的内容")
+            return
+        }
+        clearStaleCandidateOverlayForTyping()
+        resetFcitxComposing()
+        AiManualInputPanel.setText(captured)
+        log("CURRENT_INPUT captured length=${captured.length}")
+        notifyUser("已抓取当前输入框文本")
+    }
+
+    fun triggerCurrentInputAssistance() {
+        if (!configStore.enabled) return
+        val extracted = extractCurrentInputText()
+        if (extracted.isBlank()) {
+            openManualInput(replace = false)
+            notifyUser("当前输入框为空，请在此输入题目后点击发送")
+            return
+        }
+        log("CURRENT_INPUT send length=${extracted.length}")
+        triggerAssistanceWithText(extracted, source = "INPUT")
+    }
+
+    fun triggerManualInputAssistance() {
+        if (!configStore.enabled) {
+            notifyUser("请先开启 AI 模式")
+            return
+        }
+        resetFcitxComposing()
+        val manualText = AiManualInputPanel.currentText().trim()
+        if (manualText.isBlank()) {
+            log("MANUAL send rejected: empty question")
+            notifyUser("请先输入问题")
+            return
+        }
+        log("MANUAL send questionLength=${manualText.length}")
+        triggerAssistanceWithText(manualText, source = "MANUAL")
+    }
+
+    fun triggerAssistanceWithText(rawText: String, source: String = "MANUAL") {
+        val sequence = generationCounter.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = service.lifecycleScope.launch {
+            try {
+                resolveAndPublishInCoroutine(rawText = rawText, sequence = sequence, source = source)
+            } catch (e: CancellationException) {
+                log("$source request cancelled")
+                throw e
+            } catch (e: Throwable) {
+                Timber.w(e, "Data assistance workflow failed ($source)")
+                log("$source failure ${e.javaClass.simpleName}: ${e.message}")
+                AiCandidateOverlay.clear()
+                AiInlinePanel.clear()
+                notifyUser("AI 处理失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    private suspend fun resolveAndPublishInCoroutine(
+        rawText: String,
+        sequence: Long,
+        source: String
+    ) {
+        val text = rawText.trim()
+        if (text.isBlank() || sequence != generationCounter.get()) return
+        cachedRawText = text
+
+        val client = AsyncLlmClient(
+            apiKey = configStore.apiKey,
+            baseUrl = configStore.baseUrl,
+            model = configStore.model,
+            logger = { log("$source HTTP $it") }
+        )
+        val resolver = AiAnswerResolver(
+            localLookup = { query ->
+                withContext(Dispatchers.IO) { LocalSkillDatabase.findBestAnswer(skillDao, query) }
+            },
+            cloudRequest = { systemPrompt, userText, useStreaming, onDelta ->
+                client.streamOrFetchAnswer(
+                    systemPrompt = systemPrompt,
+                    userText = userText,
+                    useStreaming = useStreaming,
+                    onDelta = onDelta
+                )
+            },
+            logger = ::log
+        )
+
+        val streamBuffer = StringBuilder()
+        var lastStreamUiUpdateMs = 0L
+        val resolution = resolver.resolve(
+            rawQuestion = text,
+            options = AiAnswerResolver.RequestOptions(
+                source = source,
+                preferLocalSkills = configStore.preferLocalSkills,
+                apiKeyConfigured = configStore.apiKey.isNotBlank(),
+                configuredPrompt = configStore.systemPrompt,
+                useStreaming = configStore.useStreaming
+            ),
+            onStatus = { status ->
+                if (sequence == generationCounter.get()) {
+                    AiCandidateOverlay.setLoading(status)
+                }
+            },
+            onStreamDelta = { delta ->
+                if (sequence != generationCounter.get()) return@resolve
+                streamBuffer.append(delta)
+                val now = SystemClock.uptimeMillis()
+                if (now - lastStreamUiUpdateMs >= StreamUiThrottleMs) {
+                    lastStreamUiUpdateMs = now
+                    val partial = streamBuffer.toString().trim()
+                    if (partial.isNotBlank()) {
+                        cachedFinalResult = partial
+                        AiCandidateOverlay.setSuggestion(partial)
+                        updateInlinePanel(partial)
+                    }
+                }
+            }
+        )
+
+        if (sequence != generationCounter.get()) return
+        when (resolution) {
+            is AnswerResolution.Resolved -> {
+                cachedFinalResult = resolution.text
+                log("$source answer accepted answerLength=${resolution.text.length} local=${resolution.fromLocalSkill}")
+                publishResult(resolution.text, fromLocalSkill = resolution.fromLocalSkill)
+            }
+            is AnswerResolution.Failed -> {
+                log(resolution.logDetail)
+                AiCandidateOverlay.clear()
+                AiInlinePanel.clear()
+                notifyUser(resolution.userMessage)
+            }
+        }
+    }
+
+    fun injectCandidateOverlayText() {
+        val text = AiCandidateOverlay.currentText() ?: cachedFinalResult
+        if (text.isBlank()) return
+        injectTextToTargetField(text)
+    }
+
+    fun injectInlinePanelText() {
+        val text = AiInlinePanel.currentText().ifBlank { AiCandidateOverlay.currentText() ?: cachedFinalResult }
+        if (text.isBlank()) return
+        injectTextToTargetField(text)
+    }
+
+    fun copyLatestResultToClipboard() {
+        val text = AiInlinePanel.currentText()
+            .ifBlank { AiCandidateOverlay.currentText() ?: cachedFinalResult }
+        if (text.isBlank()) return
+        copyResultToClipboard(text)
+        notifyUser("AI 结果已复制到剪贴板")
+    }
+
+    private fun injectTextToTargetField(text: String) {
+        if (injector.isInjecting()) {
+            injector.cancel()
+            log("INJECT cancelled previous injection")
+        }
+        if (AiManualInputPanel.isVisible()) {
+            resetFcitxComposing()
+            AiManualInputPanel.hide(clearText = false)
+        }
+        log("INJECT start textLength=${text.length}")
+        val job = injector.inject(text) { succeeded ->
+            log("INJECT finished succeeded=$succeeded")
+            if (succeeded) {
+                AiCandidateOverlay.clear()
+                AiInlinePanel.clear()
+            }
+        }
+        if (job == null) {
+            log("INJECT skipped: currentInputConnection is null")
+            notifyUser("当前没有可输入的目标文本框，已保存在剪贴板")
+        }
+    }
+
+    fun panicReset(forceStopProjection: Boolean = false) {
+        val jobToCancel = activeJob
+        generationCounter.incrementAndGet()
+        activeJob = null
+        cachedRawText = ""
+        cachedFinalResult = ""
+        AiCandidateOverlay.clear()
+        AiInlinePanel.clear()
+        AiManualInputPanel.hide(clearText = true)
+        injector.cancel()
+        resetFcitxComposing()
+        val shouldStopProjection = forceStopProjection || configStore.stopProjectionOnReset
+        if (shouldStopProjection) {
+            mediaProjection?.stop()
+            mediaProjection = null
+            AiMediaProjectionStore.clearSession(service, stopProjection = true)
+        } else {
+            AiMediaProjectionStore.clearSession(service, stopProjection = false)
+        }
+        log("RESET completed stopProjection=$shouldStopProjection")
+        service.lifecycleScope.launch {
+            jobToCancel?.cancelAndJoin()
+        }
+    }
+
+    private fun clearStaleCandidateOverlayForTyping() {
+        if (!AiCandidateOverlay.isLoading()) {
+            AiCandidateOverlay.clear()
+        }
     }
 
     private fun extractCurrentInputText(): String {
@@ -176,7 +397,7 @@ class DataAssistanceCoordinator private constructor(
         val extracted = runCatching {
             connection.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString()
         }.getOrNull()
-        if (!extracted.isNullOrBlank()) return extracted
+        if (!extracted.isNullOrBlank()) return extracted.trim()
 
         val before = runCatching {
             connection.getTextBeforeCursor(4096, 0)?.toString()
@@ -187,111 +408,12 @@ class DataAssistanceCoordinator private constructor(
         return (before + after).trim()
     }
 
-    fun injectCandidateOverlayText() {
-        val text = AiCandidateOverlay.currentText() ?: cachedFinalResult
-        if (text.isBlank()) return
-        injector.inject(text)
-    }
-
-    fun panicReset() {
-        val jobToCancel = activeJob
-        generationCounter.incrementAndGet()
-        activeJob = null
-        cachedRawText = ""
-        cachedFinalResult = ""
-        AiCandidateOverlay.clear()
-        AiInlinePanel.clear()
-        AiManualInputPanel.hide(clearText = false)
-        injector.cancel()
-        AiMediaProjectionStore.clearSession(stopProjection = true)
-        service.lifecycleScope.launch {
-            jobToCancel?.cancelAndJoin()
-        }
-    }
-
-    private suspend fun findLocalAnswer(rawText: String): String? = withContext(Dispatchers.IO) {
-        val ftsQuery = LocalSkillDatabase.ftsQuery(rawText)
-        val candidates = if (ftsQuery.isNotBlank()) {
-            runCatching {
-                skillDao.searchSkillsFts(ftsQuery)
-            }.getOrDefault(emptyList()).ifEmpty {
-                skillDao.searchSkills(rawText)
-            }
-        } else {
-            skillDao.searchSkills(rawText)
-        }
-        selectBestLocalHit(rawText, candidates)?.answer
-    }
-
-    private fun selectBestLocalHit(rawText: String, candidates: List<SkillEntity>): SkillEntity? {
-        if (candidates.isEmpty()) return null
-        val normalizedRaw = rawText.lowercase()
-        return candidates
-            .map { entity ->
-                val keyword = entity.keyword.lowercase()
-                val score = when {
-                    keyword.isBlank() -> 0
-                    normalizedRaw == keyword -> 1000 + keyword.length
-                    normalizedRaw.contains(keyword) -> 700 + keyword.length
-                    keyword.contains(normalizedRaw) -> 500 + normalizedRaw.length
-                    else -> overlapScore(normalizedRaw, keyword)
-                }
-                entity to score
-            }
-            .filter { (_, score) -> score > 0 }
-            .maxWithOrNull(compareBy<Pair<SkillEntity, Int>> { it.second }.thenBy { it.first.id })
-            ?.first
-    }
-
-    private fun overlapScore(rawText: String, keyword: String): Int {
-        if (rawText.isBlank() || keyword.isBlank()) return 0
-        val rawTokens = rawText.split(TokenSeparators).filter { it.length >= 2 }.toSet()
-        val keywordTokens = keyword.split(TokenSeparators).filter { it.length >= 2 }.toSet()
-        if (rawTokens.isEmpty() || keywordTokens.isEmpty()) return 0
-        return rawTokens.intersect(keywordTokens).size * 50
-    }
-
-    private suspend fun fetchCloudAnswer(rawText: String, clipboardOnly: Boolean): String? {
-        val configuredClient = AsyncLlmClient(
-            apiKey = configStore.apiKey,
-            baseUrl = configStore.baseUrl,
-            model = configStore.model
-        )
-        llmClient = configuredClient
-        val client = configuredClient.takeIf { configStore.apiKey.isNotBlank() } ?: llmClient ?: return null
-        val promptTemplate = configStore.systemPrompt.ifBlank { systemPromptTemplate }
-        val systemPrompt = promptTemplate.replace("[OCR_RESULT]", rawText)
-        val builder = StringBuilder()
-        return client.streamAiResponse(
-            systemPrompt = systemPrompt,
-            userText = rawText,
-            onDelta = { delta ->
-                builder.append(delta)
-                val partial = builder.toString()
-                if (partial.isNotBlank() && !clipboardOnly) {
-                    cachedFinalResult = partial
-                    AiCandidateOverlay.setSuggestion(partial)
-                    updateInlinePanel(partial)
-                }
-            },
-            onComplete = { result ->
-                if (result.isNotBlank()) {
-                    cachedFinalResult = result
-                    publishResult(result, clipboardOnly)
-                }
-            }
-        )
-    }
-
-    private fun publishResult(text: String, clipboardOnly: Boolean = false) {
-        if (clipboardOnly) {
-            AiCandidateOverlay.clear()
-            AiInlinePanel.clear()
-        } else {
-            AiCandidateOverlay.setSuggestion(text)
-            updateInlinePanel(text)
-        }
+    private fun publishResult(text: String, fromLocalSkill: Boolean) {
+        AiCandidateOverlay.setSuggestion(text)
+        updateInlinePanel(text)
         copyResultToClipboard(text)
+        val sourceHint = if (fromLocalSkill) "本地知识库命中" else "AI 结果已就绪"
+        notifyUser("$sourceHint：已放入候选栏第 1 项并复制")
     }
 
     private fun copyResultToClipboard(text: String) {
@@ -300,8 +422,10 @@ class DataAssistanceCoordinator private constructor(
             service.clipboardManager.setPrimaryClip(
                 ClipData.newPlainText("AI 数据辅助", text)
             )
+            log("CLIPBOARD write success textLength=${text.length}")
         }.onFailure {
             Timber.w(it, "Failed to copy AI result to clipboard")
+            log("CLIPBOARD write failed ${it.javaClass.simpleName}: ${it.message}")
         }
     }
 
@@ -313,17 +437,62 @@ class DataAssistanceCoordinator private constructor(
         }
     }
 
+    private fun resetFcitxComposing() {
+        runCatching {
+            service.postFcitxJob { reset() }
+        }
+    }
+
+    private fun notifyUser(message: String) {
+        runCatching {
+            Toast.makeText(service, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun log(message: String) {
+        AiDebugLog.append(service, message)
+    }
+
+    private fun dispose() {
+        generationCounter.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
+        injector.cancel()
+        AiCandidateOverlay.clear()
+        AiInlinePanel.clear()
+        AiManualInputPanel.hide(clearText = true)
+        ocrPipeline.close()
+        AiMediaProjectionStore.clearSession(service, stopProjection = true)
+    }
+
     companion object {
-        private val TokenSeparators =
-            Regex("\\s+|[\\uFF0C\\u3002\\uFF01\\uFF1F\\u3001\\uFF1B\\uFF1A,.!?;:\\[\\]\\uFF08\\uFF09(){}<>\"'`]+")
+        private const val StreamUiThrottleMs = 80L
 
         @Volatile
         private var instance: DataAssistanceCoordinator? = null
+
+        internal fun buildEffectiveSystemPrompt(
+            configuredPrompt: String,
+            userText: String,
+            source: String
+        ): String = AiAnswerResolver.buildEffectiveSystemPrompt(configuredPrompt, userText, source)
+
+        internal fun isEchoOfQuestion(question: String, answer: String?): Boolean =
+            AiAnswerResolver.isEchoOfQuestion(question, answer)
 
         fun getInstance(service: FcitxInputMethodService): DataAssistanceCoordinator {
             return instance?.takeIf { it.service === service } ?: synchronized(this) {
                 instance?.takeIf { it.service === service } ?: DataAssistanceCoordinator(service).also {
                     instance = it
+                }
+            }
+        }
+
+        fun release(service: FcitxInputMethodService) {
+            synchronized(this) {
+                if (instance?.service === service) {
+                    instance?.dispose()
+                    instance = null
                 }
             }
         }

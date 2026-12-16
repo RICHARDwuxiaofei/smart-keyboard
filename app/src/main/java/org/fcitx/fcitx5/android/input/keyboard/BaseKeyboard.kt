@@ -88,7 +88,7 @@ abstract class BaseKeyboard(
      */
     private val touchTarget = hashMapOf<Int, View>()
 
-    private val panicSwipeThreshold = 100f
+    private val panicSwipeThreshold = dp(48f)
     private val panicHorizontalTolerance = dp(80f)
     private var panicPointerId0 = MotionEvent.INVALID_POINTER_ID
     private var panicPointerId1 = MotionEvent.INVALID_POINTER_ID
@@ -442,6 +442,7 @@ abstract class BaseKeyboard(
                 val horizontalStable = abs(dx0) <= panicHorizontalTolerance && abs(dx1) <= panicHorizontalTolerance
                 if (!panicGestureConsumed && bothMovingDown && horizontalStable) {
                     panicGestureConsumed = true
+                    cancelChildTouches(event)
                     onPanicGesture?.invoke()
                     return true
                 }
@@ -457,6 +458,18 @@ abstract class BaseKeyboard(
         return panicGestureConsumed
     }
 
+    private fun cancelChildTouches(sourceEvent: MotionEvent) {
+        val cancelEvent = MotionEvent.obtain(sourceEvent).apply {
+            action = MotionEvent.ACTION_CANCEL
+        }
+        try {
+            super.dispatchTouchEvent(cancelEvent)
+        } finally {
+            cancelEvent.recycle()
+        }
+        touchTarget.clear()
+    }
+
     private fun resetPanicGesture() {
         panicPointerId0 = MotionEvent.INVALID_POINTER_ID
         panicPointerId1 = MotionEvent.INVALID_POINTER_ID
@@ -465,7 +478,6 @@ abstract class BaseKeyboard(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (handlePanicGesture(event)) return true
         if (vivoKeypressWorkaround) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {

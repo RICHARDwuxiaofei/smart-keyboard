@@ -17,6 +17,7 @@ import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputMethodSubtype
 import android.widget.FrameLayout
 import android.widget.PopupMenu
+import android.widget.Toast
 import android.widget.ViewAnimator
 import android.widget.inline.InlineContentView
 import androidx.annotation.Keep
@@ -37,6 +38,7 @@ import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.extension.ai.AiCandidateOverlay
 import org.fcitx.fcitx5.android.extension.ai.AiConfigStore
 import org.fcitx.fcitx5.android.extension.ai.AiSettingsActivity
 import org.fcitx.fcitx5.android.extension.ai.AiTriggerMode
@@ -121,6 +123,19 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private var isCapabilityFlagsPassword: Boolean = false
     private var isKeyboardLayoutNumber: Boolean = false
     private var isToolbarManuallyToggled: Boolean = false
+    private var isRawCandidateEmpty: Boolean = true
+
+    private val aiCandidateListener: () -> Unit = {
+        view.post {
+            syncCandidateBarState()
+        }
+        Unit
+    }
+
+    private fun syncCandidateBarState() {
+        val effectiveEmpty = isRawCandidateEmpty && !AiCandidateOverlay.hasOverlay()
+        barStateMachine.push(CandidatesUpdated, CandidateEmpty to effectiveEmpty)
+    }
 
     private enum class NumberRowState { Auto, ForceShow, ForceHide }
 
@@ -368,13 +383,13 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 0,
                 MenuItemAiScreenshot,
                 0,
-                if (aiEnabled && currentMode == AiTriggerMode.Screenshot) "AI 截图模式 ✓" else "AI 截图模式"
+                if (aiEnabled && currentMode == AiTriggerMode.Screenshot) "AI 截图 OCR 模式 ✓" else "AI 截图 OCR 模式"
             )
             menu.add(
                 0,
                 MenuItemAiManual,
                 1,
-                if (aiEnabled && currentMode == AiTriggerMode.ManualInput) "AI 手动模式 ✓" else "AI 手动模式"
+                if (aiEnabled && currentMode == AiTriggerMode.ManualInput) "AI 手动问答模式 ✓" else "AI 手动问答模式"
             )
             menu.add(0, MenuItemAiOff, 2, "关闭 AI 模式")
             menu.add(0, MenuItemAiSettings, 3, "AI 设置")
@@ -384,16 +399,19 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     MenuItemAiScreenshot -> {
                         aiConfig.enabled = true
                         aiConfig.triggerMode = AiTriggerMode.Screenshot
+                        Toast.makeText(service, "已切换：AI 截图 OCR 模式（长按空格识屏）", Toast.LENGTH_SHORT).show()
                         true
                     }
                     MenuItemAiManual -> {
                         aiConfig.enabled = true
                         aiConfig.triggerMode = AiTriggerMode.ManualInput
+                        Toast.makeText(service, "已切换：AI 手动问答模式（长按句号输入）", Toast.LENGTH_SHORT).show()
                         true
                     }
                     MenuItemAiOff -> {
                         aiConfig.enabled = false
-                        DataAssistanceCoordinator.getInstance(service).panicReset()
+                        DataAssistanceCoordinator.getInstance(service).panicReset(forceStopProjection = true)
+                        Toast.makeText(service, "已关闭 AI 模式", Toast.LENGTH_SHORT).show()
                         true
                     }
                     MenuItemAiSettings -> {
@@ -498,6 +516,17 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         ClipboardManager.addOnUpdateListener(onClipboardUpdateListener)
         clipboardSuggestion.registerOnChangeListener(onClipboardSuggestionUpdateListener)
         clipboardItemTimeout.registerOnChangeListener(onClipboardTimeoutUpdateListener)
+        AiCandidateOverlay.addListener(aiCandidateListener)
+        syncCandidateBarState()
+    }
+
+    fun dispose() {
+        AiCandidateOverlay.removeListener(aiCandidateListener)
+        ClipboardManager.removeOnUpdateListener(onClipboardUpdateListener)
+        clipboardSuggestion.unregisterOnChangeListener(onClipboardSuggestionUpdateListener)
+        clipboardItemTimeout.unregisterOnChangeListener(onClipboardTimeoutUpdateListener)
+        clipboardTimeoutJob?.cancel()
+        clipboardTimeoutJob = null
     }
 
     override fun onStartInput(info: EditorInfo, capFlags: CapabilityFlags) {
@@ -521,11 +550,17 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     }
 
     override fun onPreeditEmptyStateUpdate(empty: Boolean) {
-        barStateMachine.push(PreeditUpdated, PreeditEmpty to empty)
+        if (empty && AiCandidateOverlay.hasOverlay()) {
+            barStateMachine.push(PreeditUpdated, PreeditEmpty to true)
+            syncCandidateBarState()
+        } else {
+            barStateMachine.push(PreeditUpdated, PreeditEmpty to empty)
+        }
     }
 
     override fun onCandidateUpdate(data: CandidateListEvent.Data) {
-        barStateMachine.push(CandidatesUpdated, CandidateEmpty to data.candidates.isEmpty())
+        isRawCandidateEmpty = data.candidates.isEmpty()
+        syncCandidateBarState()
     }
 
     override fun onWindowAttached(window: InputWindow) {

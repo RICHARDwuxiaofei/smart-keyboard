@@ -9,11 +9,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.core.FcitxAPI
-import org.fcitx.fcitx5.android.core.FcitxKeyMapping
 import org.fcitx.fcitx5.android.core.KeyStates
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
-import org.fcitx.fcitx5.android.extension.ai.AiManualInputPanel
 import org.fcitx.fcitx5.android.extension.ai.DataAssistanceCoordinator
 import org.fcitx.fcitx5.android.input.broadcast.PreeditEmptyStateComponent
 import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateComponent
@@ -177,7 +175,10 @@ class CommonKeyActionListener :
                     }
                 }
                 is SpaceLongPressAction -> {
-                    DataAssistanceCoordinator.getInstance(service).triggerDataAssistance()
+                    val handled = DataAssistanceCoordinator.getInstance(service).triggerSpaceLongPress()
+                    if (!handled) {
+                        showInputMethodPicker()
+                    }
                 }
                 else -> {}
             }
@@ -188,11 +189,11 @@ class CommonKeyActionListener :
         val coordinator = DataAssistanceCoordinator.getInstance(service)
         return when (action) {
             is AiOpenManualInputAction -> {
-                coordinator.enableManualModeAndOpenInput()
+                coordinator.openManualInputFromPeriodKey()
                 true
             }
             is AiCaptureCurrentInputAction -> {
-                if (coordinator.isManualModeEnabled()) {
+                if (coordinator.isAiEnabled()) {
                     coordinator.captureCurrentInputForManualMode()
                     true
                 } else {
@@ -201,36 +202,6 @@ class CommonKeyActionListener :
                     }
                     true
                 }
-            }
-            is SpaceLongPressAction -> {
-                if (coordinator.isManualModeEnabled()) {
-                    coordinator.triggerCurrentInputAssistance()
-                    true
-                } else {
-                    false
-                }
-            }
-            is FcitxKeyAction -> {
-                if (!AiManualInputPanel.isVisible()) return false
-                AiManualInputPanel.append(action.act)
-                true
-            }
-            is CommitAction -> {
-                if (!AiManualInputPanel.isVisible()) return false
-                AiManualInputPanel.append(action.text)
-                true
-            }
-            is SymAction -> {
-                if (!AiManualInputPanel.isVisible()) return false
-                when (action.sym.sym) {
-                    FcitxKeyMapping.FcitxKey_BackSpace -> AiManualInputPanel.backspace()
-                    FcitxKeyMapping.FcitxKey_space -> AiManualInputPanel.append(" ")
-                    FcitxKeyMapping.FcitxKey_Return -> AiManualInputPanel.append("\n")
-                    else -> action.sym.sym.takeIf { it in 0x20..0x10FFFF }?.let {
-                        AiManualInputPanel.append(String(Character.toChars(it)))
-                    }
-                }
-                true
             }
             else -> false
         }

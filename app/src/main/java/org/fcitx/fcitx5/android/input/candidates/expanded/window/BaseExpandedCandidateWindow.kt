@@ -19,6 +19,7 @@ import org.fcitx.fcitx5.android.core.CandidateAction
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.extension.ai.AiCandidateOverlay
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.BooleanKey.ExpandedCandidatesEmpty
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.TransitionEvent.ExpandedCandidatesAttached
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.TransitionEvent.ExpandedCandidatesDetached
@@ -141,7 +142,7 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
             pagingSourceFactory = {
                 CandidatesPagingSource(
                     fcitx,
-                    total = horizontalCandidate.adapter.total,
+                    total = horizontalCandidate.rawCandidateTotal(),
                     offset = adapter.offset
                 )
             }
@@ -161,12 +162,17 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
         }
         updateTabs(fcitx.runImmediately { inputPanelCached.tabs })
         offsetJob = service.lifecycleScope.launch {
-            horizontalCandidate.expandedCandidateOffset.collect {
-                if (it <= 0) {
+            horizontalCandidate.expandedCandidateOffset.collect { displayedCount ->
+                val fcitxOffset = if (AiCandidateOverlay.hasOverlay()) {
+                    (displayedCount - 1).coerceAtLeast(0)
+                } else {
+                    displayedCount
+                }
+                if (fcitxOffset <= 0 && horizontalCandidate.rawCandidateTotal() <= 0) {
                     windowManager.attachWindow(KeyboardWindow)
                 } else {
                     candidateLayout.resetPosition()
-                    adapter.refreshWithOffset(it)
+                    adapter.refreshWithOffset(fcitxOffset)
                 }
             }
         }
@@ -195,7 +201,7 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
     override fun onDetached() {
         bar.expandButtonStateMachine.push(
             ExpandedCandidatesDetached,
-            ExpandedCandidatesEmpty to (horizontalCandidate.adapter.total == adapter.offset)
+            ExpandedCandidatesEmpty to (horizontalCandidate.rawCandidateTotal() <= adapter.offset)
         )
         candidatesSubmitJob?.cancel()
         offsetJob?.cancel()
